@@ -307,7 +307,16 @@ class HcReadCall(HcRead):
                 if self.attention
                 else layer._post_attention_layernorm_weight_bf16
             )
-            fused = apply_mhc_post_pre_boundary(
+            if (
+                getattr(layer.self_attn, "flash_decode", None) is not None
+                and self.batch.forward_mode.is_decode()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.srt.models.deepseek_v4_flash_decode import boundary
+            else:
+                boundary = apply_mhc_post_pre_boundary
+
+            fused = boundary(
                 value,
                 residual.streams,
                 residual.post,

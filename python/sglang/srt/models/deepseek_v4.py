@@ -1559,6 +1559,7 @@ class MqaAttentionBase(nn.Module):
 
 
 class MQALayer(MqaAttentionBase):
+    flash_decode = None
     is_dsv41: bool = False
     _v41f_qkv_weights: Optional[Tuple[torch.Tensor, ...]] = None
     _v41f_o_weight: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -2520,6 +2521,13 @@ class MQALayer(MqaAttentionBase):
     ) -> torch.Tensor:
         assert self.alt_streams is not None
         assert len(self.alt_streams) >= 3
+
+        if self.flash_decode is not None and q_out is None and x_quant is None:
+            q = self.flash_decode.prepare(
+                self, x, positions, forward_batch, attn_backend
+            )
+            if q is not None:
+                return q
 
         current_stream = torch.cuda.current_stream()
         stream_kv = self.alt_streams[0]
@@ -3685,6 +3693,16 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        # At attention TP=1 _project_wo_b never defers a reduction.
+        if (
+            self.flash_decode is not None
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+        ):
+            projected = self.flash_decode.project(self, o, positions, forward_batch)
+            if projected is not None:
+                return projected
+
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -5658,6 +5676,11 @@ class DeepseekV4ForCausalLM(
 
     @property
     def _direct_weight_update_error(self) -> Optional[str]:
+        if getattr(self, "_flash_decode", None) is not None:
+            return (
+                "load_format='direct' cannot refresh packed DeepSeek V4 Flash "
+                "weights. Use the default load format."
+            )
         # Use deployment configuration, not the caches on this PP rank, so
         # all ranks reject direct updates before any parameters are modified.
         if (
@@ -6231,6 +6254,8 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+            if getattr(self, "_flash_decode", None) is not None:
+                self._flash_decode.refresh(self_attn)
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -6258,6 +6283,19 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if (
+            _is_sail
+            and type(self) is DeepseekV4ForCausalLM
+            and self.config.model_type == "deepseek_v4"
+            and self.config.hidden_size == 4096
+            and self.config.num_hidden_layers == 43
+        ):
+            from sglang.srt.models.deepseek_v4_flash_decode import (
+                maybe_init_flash_decode,
+            )
+
+            self._flash_decode = maybe_init_flash_decode(self.model.layers)
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
